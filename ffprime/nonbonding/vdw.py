@@ -128,16 +128,28 @@ class XDMParameters:
             np.min(density),
         )
 
+        # this active mask ensures that we only compute the dipole for points where the density is above a certain threshold
+        density_cutoff = 1e-10
+        active = density > density_cutoff
+        dipole = np.zeros_like(density, dtype=float)
+
+        if not active.any():
+            return dipole
+        
         dens = np.clip(density, 1e-10, None)
         grad2 = np.sum(gradient**2, axis=1)
-        Q = (1.0 / 6.0) * (laplacian - (2.0 * posdef_kin) + ((1.0 / 2.0) * grad2 / dens))
+        Q = (1.0 / 6.0) * (laplacian - (4.0 * posdef_kin) + ((1.0 / 2.0) * grad2 / dens))
 
         # Catch if Q is zero or NaN
         with np.errstate(divide="ignore", invalid="ignore"):
             rhs = (2.0 / 3.0) * (np.pi * dens) ** (2.0 / 3.0) * dens / Q
 
         # Ensure that only valid points are used for the Newton-Raphson iteration
-        valid = np.isfinite(rhs) & (rhs != 0.0)
+        valid = active & np.isfinite(rhs) & (rhs != 0.0)
+
+        if not valid.any():
+            print("Warning: No valid points for Newton-Raphson iteration.")
+            return dipole
 
         r = rhs[valid]
         d = dens[valid]
@@ -177,6 +189,8 @@ class XDMParameters:
 
         # Compute the exchange-hole dipole for valid points
         a = ((8.0 * np.pi * d) / np.exp(-x)) ** (1.0 / 3.0)
+        
+        # In order to 
         dipole = np.full(dens.shape, 1e-10)
         b_valid = x / a
         b_valid[not_converged] = 1e-10  # assign small value to non-converged points
@@ -311,24 +325,31 @@ class XDMParameters:
             Ratios of effective to reference atomic volumes, shaped ``(n_atoms,)``.
         """
 
-        rdm = mol.one_rdms.get("scf")
+        rdm_a = (mol.mo.coeffsa * mol.mo.occsa) @ mol.mo.coeffsa.conj().T
+        rdm_b = (mol.mo.coeffsb * mol.mo.occsb) @ mol.mo.coeffsb.conj().T
         basis = from_iodata(mol)
 
         atcoords = mol.atcoords
         atnums = mol.atnums
 
-        density = evaluate_density(rdm, basis, grid.points)
-        gradient = evaluate_density_gradient(rdm, basis, grid.points)
-        laplacian = evaluate_density_laplacian(rdm, basis, grid.points)
-        posdef_kin = evaluate_posdef_kinetic_energy_density(rdm, basis, grid.points)
+        density_a = evaluate_density(rdm_a, basis, grid.points)
+        density_b = evaluate_density(rdm_b, basis, grid.points)
+        gradient_a = evaluate_density_gradient(rdm_a, basis, grid.points)
+        gradient_b = evaluate_density_gradient(rdm_b, basis, grid.points)
+        laplacian_a = evaluate_density_laplacian(rdm_a, basis, grid.points)
+        laplacian_b = evaluate_density_laplacian(rdm_b, basis, grid.points)
+        posdef_kin_a = evaluate_posdef_kinetic_energy_density(rdm_a, basis, grid.points)
+        posdef_kin_b = evaluate_posdef_kinetic_energy_density(rdm_b, basis, grid.points)
 
         volume_ratios = atvolumes / ref_atvolumes
         a_eff = np.array(
             [(volume_ratios[i]) * Element(atnum).pold["crc"] for i, atnum in enumerate(atnums)]
         )
 
-        dipole = self._compute_hole_dipole_magnitude(density, gradient, laplacian, posdef_kin)
-        print(dipole.shape, "dipole.shape")
+        dipole_a = self._compute_hole_dipole_magnitude(density_a, gradient_a, laplacian_a, posdef_kin_a)
+        dipole_b = self._compute_hole_dipole_magnitude(density_b, gradient_b, laplacian_b, posdef_kin_b)
+        print(dipole_a.shape, "dipole_a.shape")
+        print(dipole_b.shape, "dipole_b.shape")
 
         # Store the exchange-hole multipole moments up to the specified order for each atom in a 2D array
         if higher_order_terms:
@@ -336,19 +357,25 @@ class XDMParameters:
         else:
             max_order = 1
 
-        moments = np.zeros((len(atnums), max_order), dtype=float)
+        moments_a = np.zeros((len(atnums), max_order), dtype=float)
         for i in range(len(atnums)):
-            moments[i, :] = self._compute_hole_expectation_moments_for_atom(
-                atcoords[i], grid, part_weights[i], density, dipole, max_order
+            moments_a[i, :] = self._compute_hole_expectation_moments_for_atom(
+                atcoords[i], grid, part_weights[i], density_a, dipole_a, max_order
+            )
+
+        moments_b = np.zeros((len(atnums), max_order), dtype=float)
+        for i in range(len(atnums)):
+            moments_b[i, :] = self._compute_hole_expectation_moments_for_atom(
+                atcoords[i], grid, part_weights[i], density_b, dipole_b, max_order
             )
 
         # Compute the C6, C8, and C10 dispersion coefficients for each atom pair avoiding for loops
-        M1 = moments[:, 0]
+        M1 = moments_a[:, 0] + moments_b[:, 0]  # Sum of first-order moments for each atom
         c6s = self.compute_c6(M1[:, None], M1[None, :], a_eff[:, None], a_eff[None, :])
 
         if higher_order_terms:
-            M2 = moments[:, 1]
-            M3 = moments[:, 2]
+            M2 = moments_a[:, 1] + moments_b[:, 1]
+            M3 = moments_a[:, 2] + moments_b[:, 2]
             c8s = self.compute_c8(
                 M1[:, None], M1[None, :], M2[:, None], M2[None, :], a_eff[:, None], a_eff[None, :]
             )
@@ -362,5 +389,9 @@ class XDMParameters:
                 a_eff[:, None],
                 a_eff[None, :],
             )
+        else:
+            # If higher_order_terms is False, set c8s and c10s to None
+            c8s = None
+            c10s = None
 
         return c6s, c8s, c10s, a_eff, volume_ratios
