@@ -1,5 +1,12 @@
 from atomdb import Element
+from gbasis.wrappers import from_iodata
 import numpy as np
+from gbasis.evals.density import (
+    evaluate_density,
+    evaluate_density_gradient,
+    evaluate_density_laplacian,
+    evaluate_posdef_kinetic_energy_density,
+)
 
 
 class TSParameters:
@@ -58,87 +65,302 @@ class TSParameters:
 
 
 class XDMParameters:
-    def __init__(self, dens, atvolumes, ref_atvolumes):
-        pass
+    def __init__(
+        self,
+        mol,
+        grid,
+        part_weights,
+        atvolumes,
+        ref_atvolumes,
+        higher_order_terms=False,
+    ):
+        self.mol = mol
+        self.grid = grid
+        self.part_weights = part_weights
+        self.atvolumes = atvolumes
+        self.ref_atvolumes = ref_atvolumes
+        self.higher_order_terms = higher_order_terms
 
-    @staticmethod
-    def xdm_parameters(dens, atvolumes, ref_atvolumes):
-        """Compute XDM dispersion parameters for a set of atoms.
-        ..math::"""
-        return print("not implemented yet")
+    def _compute_hole_dipole_magnitude(
+        self, density, gradient, laplacian, posdef_kin, x0=2.0, step=1.0, max_iter=100, tol=1e-10
+    ):
+        """Solve for the exchange-hole dipole magnitude using the Becke-Roussel approximation.
 
-    def compute_hole_parameters(self, density, gradient, laplacian, posdef_kin):
-        """Solve for the exchange-hole parameters a,b for each atom."""
+        Parameters
+        ----------
+        density : np.ndarray
+            Electron density at grid points, shaped ``(n_points,)``.
+        gradient : np.ndarray
+            Gradient of the electron density at grid points, shaped ``(n_points, 3)``.
+        laplacian : np.ndarray
+            Laplacian of the electron density at grid points, shaped ``(n_points,)``
+        posdef_kin : np.ndarray
+            Positive-definite kinetic energy density at grid points, shaped ``(n_points,)``.
+        x0 : float, optional
+            Pre-initial guess for computing Newton-Raphson initial values, by default 2.0.
+        step : float, optional
+            Initial step size computing Newton-Raphson initial values, by default 1.0.
+        max_iter : int, optional
+            Maximum number of iterations for the Newton-Raphson method, by default 100.
+        tol : float, optional
+            Tolerance for convergence in the Newton-Raphson method, by default 1e-10.
 
-        def xhole_functions(x, rhs):
-            """Nonlinear equations for the exchange-hole parameters a,b."""
-            f = (x * np.exp((-2.0 * x / 3.0)) / (x - 2.0)) - rhs
-            df = ((2.0 / 3.0) * (-(x**2.0) + 2.0 * x - 3.0) * np.exp(-2.0 * x / 3.0)) / (
+        Returns
+        -------
+        dipole : np.ndarray
+            Exchange-hole dipole magnitude at grid points, shaped ``(n_points,)``.
+        """
+
+        # Define nonlinear equation and its derivative for Newton-Raphson iteration
+        def f(x):
+            """Nonlinear equation used to solve for the exchange-hole parameters."""
+            return x * np.exp((-2.0 * x / 3.0)) / (x - 2.0)
+
+        def df(x):
+            """Derivative of the nonlinear equation."""
+            return ((2.0 / 3.0) * (-(x**2.0) + 2.0 * x - 3.0) * np.exp(-2.0 * x / 3.0)) / (
                 (x - 2.0) ** 2.0
             )
-            return f, df
 
-        def newton_raphson_solve(rhs, dens, max_iter=100, tol=1e-10):
-            """Solve for the exchange-hole parameters a,b for each atom."""
-            x0, step = 2.0, 1.0
+        print(
+            "Clipping density to avoid division by zero or unphysical negative values,"
+            "np.min(density)=",
+            np.min(density),
+        )
 
-            # Intial guess
-            if rhs != 0.0:
-                direction = np.sign(rhs)
-                for _ in range(16):
-                    x = x0 + (direction * step)
-                    f = xhole_functions(x, rhs)[0]
-                    if direction * f > 0.0:
-                        # print(
-                        #     f"Initial guess found: x0={x0}, step={step}, rhs={rhs}, f={f} in {_} steps"
-                        # )
-                        break
-                    step *= 0.1
-                else:
-                    raise Exception("Failed to find initial guess for Newton-Raphson iteration.")
-            else:
-                print(f"rhs=0.0, returning x0={x0}")
-                x = x0
+        dens = np.clip(density, 1e-10, None)
+        grad2 = np.sum(gradient**2, axis=1)
+        Q = (1.0 / 6.0) * (laplacian - (2.0 * posdef_kin) + ((1.0 / 2.0) * grad2 / dens))
 
-            # Newton-Raphson iteration
-            for _ in range(max_iter):
-                f, df = xhole_functions(x, rhs)
-                x1 = x - f / df
-                if abs(df) < 1e-15:
-                    raise Exception(
-                        "Derivative of non-linear function f is too small, cannot continue Newton-Raphson iteration."
-                    )
-                if abs(x1 - x) < tol:
-                    # print(f"Converged after {_} iterations: x={x1}, rhs={rhs}, f={f}")
-                    break
-                x = x1
+        # Catch if Q is zero or NaN
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rhs = (2.0 / 3.0) * (np.pi * dens) ** (2.0 / 3.0) * dens / Q
 
-            # Compute a and b from x
-            a = ((8 * np.pi * dens) / np.exp(-x)) ** (1.0 / 3.0)
-            b = x / a
-            # print(f"Returning computed b={b}")
-            return a, b
+        # Ensure that only valid points are used for the Newton-Raphson iteration
+        valid = np.isfinite(rhs) & (rhs != 0.0)
 
-        a = np.zeros_like(density, dtype=float)
-        b = np.zeros_like(density, dtype=float)
+        r = rhs[valid]
+        d = dens[valid]
+        direction = np.sign(r)
 
-        for i, dens in enumerate(density):
-            dens = np.clip(dens, 1e-10, None)  # Avoid division by zero or negative densities
-            grad = gradient[i]
-            lap = laplacian[i]
-            tau = posdef_kin[i]
-            Q_sigma = (1.0 / 6.0) * (lap - (2.0 * tau) + ((1.0 / 2.0) * np.sum(grad**2) / dens))
-            Q_sigma = np.clip(Q_sigma, 1e-10, None)  # Avoid division by zero or negative Q_sigma
-            rhs = (2.0 / 3.0) * (np.pi * dens) ** (2.0 / 3.0) * dens / Q_sigma
+        # Initial guess for Newton-Raphson iteration
+        x = np.full(r.shape, x0)
+        found = np.zeros(r.shape, dtype=bool)
+        for _ in range(16):
+            trial = x0 + (direction * step)
+            # Trial point lies between pole and root and not already found
+            ok = (direction * (f(trial) - r) > 0.0) & (~found)
+            # Points that passed store trial value and mark as found
+            x[ok] = trial[ok]
+            found |= ok
+            step *= 0.1
+        if not found.all():
+            raise RuntimeError(f"No initial guess for {(~found).sum()} grid points")
 
-            a[i], b[i] = newton_raphson_solve(rhs, dens)
+        # Newton-Raphson iteration
+        from scipy.optimize import newton
 
-        return a, b
+        x, converged, zero_der = newton(
+            lambda x, rhs: f(x) - rhs,
+            x0=x,
+            fprime=lambda x, rhs: df(x),
+            args=(r,),
+            tol=tol,
+            maxiter=max_iter,
+            full_output=True,
+            disp=False,  # don't raise if some points fail
+        )
 
-    def exchange_hole(self):
-        """Compute the exchange-hole for each atom."""
-        return print("not implemented yet")
+        not_converged = ~converged
+        if not_converged.any():
+            print(f"Warning: {not_converged.sum()} of {r.size} points did not converge.")
 
-    def exchange_hole_moments(self):
-        """Compute the exchange-hole multipole moments for each atom."""
-        return print("not implemented yet")
+        # Compute the exchange-hole dipole for valid points
+        a = ((8.0 * np.pi * d) / np.exp(-x)) ** (1.0 / 3.0)
+        dipole = np.full(dens.shape, 1e-10)
+        b_valid = x / a
+        b_valid[not_converged] = 1e-10  # assign small value to non-converged points
+        dipole[valid] = b_valid  # assign computed values to valid points
+        return dipole
+
+    def _compute_hole_expectation_moments_for_atom(
+        self, atcoord, grid, part_weights, density, dipole, max_order
+    ):
+        """Compute the expectation values of the exchange-hole
+        multipole moments for each atom up to a specified order.
+
+        Parameters
+        ----------
+        atcoord : np.ndarray
+            Atomic coordinates of the atom, shaped ``(n_atoms, 3)``.
+        grid : MolGrid
+            Full molecular integration grid with n_points.
+        part_weights : np.ndarray
+            Partition/Stockholder weights for each grid point, shaped ``(3, n_points)``.
+        density : np.ndarray
+            Electron density at each grid point, shaped ``(n_points,)``.
+        dipole : np.ndarray
+            Exchange-hole dipole magnitude at each grid point, shaped ``(n_points,)``.
+        max_order : int
+            Maximum order of the multipole moments to compute.
+
+        Returns
+        -------
+        moments : np.ndarray
+            Expectation values of the exchange-hole multipole moments
+            up to the specified order, shaped ``(n_atoms, max_order)``.
+        """
+        r_vec = atcoord - grid.points
+        r_mag = np.linalg.norm(r_vec, axis=1)
+
+        # Ensure that the dipole does not exceed distance to the closest nucleus
+        dipole = np.minimum(dipole, r_mag)
+
+        # Compute the expectation values of the exchange-hole multipole moments up to a specified order
+        moments = np.zeros((max_order))
+        for order in range(1, max_order + 1):
+            Ml = r_mag**order - (r_mag - dipole) ** order
+            integrand = part_weights * density * (Ml**2)
+            moments[order - 1] = grid.integrate(integrand)
+
+        return moments
+
+    @staticmethod
+    def compute_c6(M1_i, M1_j, a_i, a_j):
+        """Compute the C6 dispersion coefficient between two atoms.
+        ..math::
+            C6 = alpha_i * alpha_j * M1_i * M1_j / (alpha_i * M1_j + alpha_j * M1_i)
+
+        Returns
+        -------
+        c6 : np.ndarray
+            C6 dispersion coefficient, shaped ``(n_atoms, n_atoms)``
+        """
+        # (N, 1) * (1, N) * (N, 1) * (1, N) / ((N, 1) * (1, N) + (N, 1) * (1, N)) = (N, N)
+        return (M1_i * M1_j * a_i * a_j) / (M1_i * a_j + M1_j * a_i)
+
+    @staticmethod
+    def compute_c8(M1_i, M1_j, M2_i, M2_j, a_i, a_j):
+        """Compute the C8 dispersion coefficient between two atoms.
+        ..math::
+            C8 =  (3 / 2) * alpha_i * alpha_j * (M1_i * M2_j + M2_i * M1_j)
+            / (alpha_i * M1_j + alpha_j * M1_i)
+
+        Returns
+        -------
+        c8 : np.ndarray
+            C8 dispersion coefficient, shaped ``(n_atoms, n_atoms)``
+        """
+        return ((3.0 / 2.0) * (M1_i * M2_j + M2_i * M1_j) * a_i * a_j) / (M1_i * a_j + M1_j * a_i)
+
+    @staticmethod
+    def compute_c10(M1_i, M1_j, M2_i, M2_j, M3_i, M3_j, a_i, a_j):
+        """Compute the C10 dispersion coefficient between two atoms.
+        ..math::
+            C10 = 2 * (M1_i * M3_j + M3_i * M1_j) * alpha_i * alpha_j
+            / (alpha_i * M1_j + alpha_j * M1_i) +
+            (21 / 5) * (M2_i * M2_j * alpha_i * alpha_j) / (alpha_i * M1_j + alpha_j * M1_i)
+
+        Returns
+        -------
+        c10 : np.ndarray
+            C10 dispersion coefficient, shaped ``(n_atoms, n_atoms)``
+        """
+        return 2.0 * ((M1_i * M3_j + M3_i * M1_j) * a_i * a_j) / (M1_i * a_j + M1_j * a_i) + (
+            (21.0 / 5.0) * (M2_i * M2_j * a_i * a_j) / (M1_i * a_j + M1_j * a_i)
+        )
+
+    def xdm_parameters(
+        self,
+        mol,
+        grid,
+        part_weights,
+        atvolumes,
+        ref_atvolumes,
+        higher_order_terms,
+    ):
+        """Compute XDM dispersion parameters for a set of atoms.
+
+        Parameters
+        ----------
+        mol : IOData
+            Molecule object containing atomic coordinates and numbers.
+        grid : MolGrid
+            Full molecular integration grid with n_points.
+        part_weights : np.ndarray
+            Partition/Stockholder weights for each grid point, shaped ``(3, n_points)``.
+        atvolumes : np.ndarray
+            Effective atomic volumes in the molecular environment, shaped ``(n_atoms,)``.
+        ref_atvolumes : np.ndarray
+            Reference free-atom volumes, shaped ``(n_atoms,)``.
+        higher_order_terms : bool
+            Whether to compute higher-order multipole moments (C8, C10) in addition to C6,
+            by default False during instance initialization.
+
+        Returns
+        -------
+        c6s : np.ndarray
+            C6 dispersion coefficients for each atom pair, shaped ``(n_atoms, n_atoms)
+        c8s : np.ndarray
+            C8 dispersion coefficients for each atom pair, shaped ``(n_atoms, n_atoms)
+        c10s : np.ndarray
+            C10 dispersion coefficients for each atom pair, shaped ``(n_atoms, n_atoms)
+        a_eff : np.ndarray
+            Environment-dependent atomic static polarizabilities, shaped ``(n_atoms,)``.
+        volume_ratios : np.ndarray
+            Ratios of effective to reference atomic volumes, shaped ``(n_atoms,)``.
+        """
+
+        rdm = mol.one_rdms.get("scf")
+        basis = from_iodata(mol)
+
+        atcoords = mol.atcoords
+        atnums = mol.atnums
+
+        density = evaluate_density(rdm, basis, grid.points)
+        gradient = evaluate_density_gradient(rdm, basis, grid.points)
+        laplacian = evaluate_density_laplacian(rdm, basis, grid.points)
+        posdef_kin = evaluate_posdef_kinetic_energy_density(rdm, basis, grid.points)
+
+        volume_ratios = atvolumes / ref_atvolumes
+        a_eff = np.array(
+            [(volume_ratios[i]) * Element(atnum).pold["crc"] for i, atnum in enumerate(atnums)]
+        )
+
+        dipole = self._compute_hole_dipole_magnitude(density, gradient, laplacian, posdef_kin)
+        print(dipole.shape, "dipole.shape")
+
+        # Store the exchange-hole multipole moments up to the specified order for each atom in a 2D array
+        if higher_order_terms:
+            max_order = 3
+        else:
+            max_order = 1
+
+        moments = np.zeros((len(atnums), max_order), dtype=float)
+        for i in range(len(atnums)):
+            moments[i, :] = self._compute_hole_expectation_moments_for_atom(
+                atcoords[i], grid, part_weights[i], density, dipole, max_order
+            )
+
+        # Compute the C6, C8, and C10 dispersion coefficients for each atom pair avoiding for loops
+        M1 = moments[:, 0]
+        c6s = self.compute_c6(M1[:, None], M1[None, :], a_eff[:, None], a_eff[None, :])
+
+        if higher_order_terms:
+            M2 = moments[:, 1]
+            M3 = moments[:, 2]
+            c8s = self.compute_c8(
+                M1[:, None], M1[None, :], M2[:, None], M2[None, :], a_eff[:, None], a_eff[None, :]
+            )
+            c10s = self.compute_c10(
+                M1[:, None],
+                M1[None, :],
+                M2[:, None],
+                M2[None, :],
+                M3[:, None],
+                M3[None, :],
+                a_eff[:, None],
+                a_eff[None, :],
+            )
+
+        return c6s, c8s, c10s, a_eff, volume_ratios
