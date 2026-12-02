@@ -53,12 +53,20 @@ class TSParameters:
         The C6 coefficients scale quadratically with the volume ratio,
         while static polarizabilities scale linearly.
         """
-        volume_ratios = np.array([atvolumes[i] / ref_atvolumes[i] for i in range(len(atnums))])
+        volume_ratios = np.array(
+            [atvolumes[i] / ref_atvolumes[i] for i in range(len(atnums))]
+        )
         c6s_eff = np.array(
-            [(volume_ratios[i]) ** 2 * Element(atnum).c6["chu"] for i, atnum in enumerate(atnums)]
+            [
+                (volume_ratios[i]) ** 2 * Element(atnum).c6["chu"]
+                for i, atnum in enumerate(atnums)
+            ]
         )
         a_eff = np.array(
-            [(volume_ratios[i]) * Element(atnum).pold["chu"] for i, atnum in enumerate(atnums)]
+            [
+                (volume_ratios[i]) * Element(atnum).pold["chu"]
+                for i, atnum in enumerate(atnums)
+            ]
         )
 
         return c6s_eff, a_eff, volume_ratios
@@ -82,7 +90,15 @@ class XDMParameters:
         self.higher_order_terms = higher_order_terms
 
     def _compute_hole_dipole_magnitude(
-        self, density, gradient, laplacian, posdef_kin, x0=2.0, step=1.0, max_iter=100, tol=1e-10
+        self,
+        density,
+        gradient,
+        laplacian,
+        posdef_kin,
+        x0=2.0,
+        step=1.0,
+        max_iter=100,
+        tol=1e-10,
     ):
         """Solve for the exchange-hole dipole magnitude using the Becke-Roussel approximation.
 
@@ -118,15 +134,14 @@ class XDMParameters:
 
         def df(x):
             """Derivative of the nonlinear equation."""
-            return ((2.0 / 3.0) * (-(x**2.0) + 2.0 * x - 3.0) * np.exp(-2.0 * x / 3.0)) / (
-                (x - 2.0) ** 2.0
-            )
+            return (
+                (2.0 / 3.0) * (-(x**2.0) + 2.0 * x - 3.0) * np.exp(-2.0 * x / 3.0)
+            ) / ((x - 2.0) ** 2.0)
 
-        print(
-            "Clipping density to avoid division by zero or unphysical negative values,"
-            "np.min(density)=",
-            np.min(density),
-        )
+        if np.min(density) <= 0.0:
+            print(
+                f"Warning: Density has non-positive values, np.min(density) = {np.min(density)} points will be clipped to avoid division by zero or unphysical negative values."
+            )
 
         # this active mask ensures that we only compute the dipole for points where the density is above a certain threshold
         density_cutoff = 1e-10
@@ -135,16 +150,20 @@ class XDMParameters:
 
         if not active.any():
             return dipole
-        
+
         dens = np.clip(density, 1e-10, None)
         grad2 = np.sum(gradient**2, axis=1)
-        Q = (1.0 / 6.0) * (laplacian - (4.0 * posdef_kin) + ((1.0 / 2.0) * grad2 / dens))
+        Q = (1.0 / 6.0) * (
+            laplacian - (4.0 * posdef_kin) + ((1.0 / 2.0) * grad2 / dens)
+        )
 
-        # Catch if Q is zero or NaN
+        # Catch if Q is zero or NaN, rhs is the right-hand side of the equation to solve for the dipole
         with np.errstate(divide="ignore", invalid="ignore"):
             rhs = (2.0 / 3.0) * (np.pi * dens) ** (2.0 / 3.0) * dens / Q
 
         # Ensure that only valid points are used for the Newton-Raphson iteration
+        zero_q = active & (Q == 0.0)
+        dipole[zero_q] = np.exp(-2.0 / 3.0) / np.cbrt(np.pi * dens[zero_q])
         valid = active & np.isfinite(rhs) & (rhs != 0.0)
 
         if not valid.any():
@@ -185,13 +204,15 @@ class XDMParameters:
 
         not_converged = ~converged
         if not_converged.any():
-            print(f"Warning: {not_converged.sum()} of {r.size} points did not converge.")
+            print(
+                f"Warning: {not_converged.sum()} of {r.size} points did not converge."
+            )
 
         # Compute the exchange-hole dipole for valid points
         a = ((8.0 * np.pi * d) / np.exp(-x)) ** (1.0 / 3.0)
-        
-        # In order to 
-        dipole = np.full(dens.shape, 1e-10)
+
+        # In order to
+        # dipole = np.full(dens.shape, 1e-10)
         b_valid = x / a
         b_valid[not_converged] = 1e-10  # assign small value to non-converged points
         dipole[valid] = b_valid  # assign computed values to valid points
@@ -265,7 +286,9 @@ class XDMParameters:
         c8 : np.ndarray
             C8 dispersion coefficient, shaped ``(n_atoms, n_atoms)``
         """
-        return ((3.0 / 2.0) * (M1_i * M2_j + M2_i * M1_j) * a_i * a_j) / (M1_i * a_j + M1_j * a_i)
+        return ((3.0 / 2.0) * (M1_i * M2_j + M2_i * M1_j) * a_i * a_j) / (
+            M1_i * a_j + M1_j * a_i
+        )
 
     @staticmethod
     def compute_c10(M1_i, M1_j, M2_i, M2_j, M3_i, M3_j, a_i, a_j):
@@ -280,9 +303,9 @@ class XDMParameters:
         c10 : np.ndarray
             C10 dispersion coefficient, shaped ``(n_atoms, n_atoms)``
         """
-        return 2.0 * ((M1_i * M3_j + M3_i * M1_j) * a_i * a_j) / (M1_i * a_j + M1_j * a_i) + (
-            (21.0 / 5.0) * (M2_i * M2_j * a_i * a_j) / (M1_i * a_j + M1_j * a_i)
-        )
+        return 2.0 * ((M1_i * M3_j + M3_i * M1_j) * a_i * a_j) / (
+            M1_i * a_j + M1_j * a_i
+        ) + ((21.0 / 5.0) * (M2_i * M2_j * a_i * a_j) / (M1_i * a_j + M1_j * a_i))
 
     def xdm_parameters(
         self,
@@ -314,11 +337,11 @@ class XDMParameters:
         Returns
         -------
         c6s : np.ndarray
-            C6 dispersion coefficients for each atom pair, shaped ``(n_atoms, n_atoms)
+            C6 dispersion coefficients for each atom, shaped ``(n_atoms,)``
         c8s : np.ndarray
-            C8 dispersion coefficients for each atom pair, shaped ``(n_atoms, n_atoms)
+            C8 dispersion coefficients for each atom, shaped ``(n_atoms,)``
         c10s : np.ndarray
-            C10 dispersion coefficients for each atom pair, shaped ``(n_atoms, n_atoms)
+            C10 dispersion coefficients for each atom, shaped ``(n_atoms,)``
         a_eff : np.ndarray
             Environment-dependent atomic static polarizabilities, shaped ``(n_atoms,)``.
         volume_ratios : np.ndarray
@@ -343,11 +366,18 @@ class XDMParameters:
 
         volume_ratios = atvolumes / ref_atvolumes
         a_eff = np.array(
-            [(volume_ratios[i]) * Element(atnum).pold["crc"] for i, atnum in enumerate(atnums)]
+            [
+                (volume_ratios[i]) * Element(atnum).pold["crc"]
+                for i, atnum in enumerate(atnums)
+            ]
         )
 
-        dipole_a = self._compute_hole_dipole_magnitude(density_a, gradient_a, laplacian_a, posdef_kin_a)
-        dipole_b = self._compute_hole_dipole_magnitude(density_b, gradient_b, laplacian_b, posdef_kin_b)
+        dipole_a = self._compute_hole_dipole_magnitude(
+            density_a, gradient_a, laplacian_a, posdef_kin_a
+        )
+        dipole_b = self._compute_hole_dipole_magnitude(
+            density_b, gradient_b, laplacian_b, posdef_kin_b
+        )
         print(dipole_a.shape, "dipole_a.shape")
         print(dipole_b.shape, "dipole_b.shape")
 
@@ -370,15 +400,30 @@ class XDMParameters:
             )
 
         # Compute the C6, C8, and C10 dispersion coefficients for each atom pair avoiding for loops
-        M1 = moments_a[:, 0] + moments_b[:, 0]  # Sum of first-order moments for each atom
+        M1 = (
+            moments_a[:, 0] + moments_b[:, 0]
+        )  # Sum of first-order moments for each atom
         c6s = self.compute_c6(M1[:, None], M1[None, :], a_eff[:, None], a_eff[None, :])
+        # We don't need for the moment the full pair matrix so C6 is returned as the atomic C6 coefficients,
+        # not the pairwise matrix. The pairwise matrix can be computed later if needed.
+        c6s = np.diag(
+            c6s
+        )  # Extract the diagonal elements to get atomic C6 coefficients
 
         if higher_order_terms:
             M2 = moments_a[:, 1] + moments_b[:, 1]
             M3 = moments_a[:, 2] + moments_b[:, 2]
             c8s = self.compute_c8(
-                M1[:, None], M1[None, :], M2[:, None], M2[None, :], a_eff[:, None], a_eff[None, :]
+                M1[:, None],
+                M1[None, :],
+                M2[:, None],
+                M2[None, :],
+                a_eff[:, None],
+                a_eff[None, :],
             )
+            c8s = np.diag(
+                c8s
+            )  # Extract the diagonal elements to get atomic C8 coefficients
             c10s = self.compute_c10(
                 M1[:, None],
                 M1[None, :],
@@ -389,6 +434,9 @@ class XDMParameters:
                 a_eff[:, None],
                 a_eff[None, :],
             )
+            c10s = np.diag(
+                c10s
+            )  # Extract the diagonal elements to get atomic C10 coefficients
         else:
             # If higher_order_terms is False, set c8s and c10s to None
             c8s = None
