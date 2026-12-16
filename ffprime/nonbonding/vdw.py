@@ -53,20 +53,12 @@ class TSParameters:
         The C6 coefficients scale quadratically with the volume ratio,
         while static polarizabilities scale linearly.
         """
-        volume_ratios = np.array(
-            [atvolumes[i] / ref_atvolumes[i] for i in range(len(atnums))]
-        )
+        volume_ratios = np.array([atvolumes[i] / ref_atvolumes[i] for i in range(len(atnums))])
         c6s_eff = np.array(
-            [
-                (volume_ratios[i]) ** 2 * Element(atnum).c6["chu"]
-                for i, atnum in enumerate(atnums)
-            ]
+            [(volume_ratios[i]) ** 2 * Element(atnum).c6["chu"] for i, atnum in enumerate(atnums)]
         )
         a_eff = np.array(
-            [
-                (volume_ratios[i]) * Element(atnum).pold["chu"]
-                for i, atnum in enumerate(atnums)
-            ]
+            [(volume_ratios[i]) * Element(atnum).pold["chu"] for i, atnum in enumerate(atnums)]
         )
 
         return c6s_eff, a_eff, volume_ratios
@@ -95,8 +87,6 @@ class XDMParameters:
         gradient,
         laplacian,
         posdef_kin,
-        x0=2.0,
-        step=1.0,
         max_iter=100,
         tol=1e-10,
     ):
@@ -127,23 +117,12 @@ class XDMParameters:
             Exchange-hole dipole magnitude at grid points, shaped ``(n_points,)``.
         """
 
-        # Define nonlinear equation and its derivative for Newton-Raphson iteration
-        def f(x):
-            """Nonlinear equation used to solve for the exchange-hole parameters."""
-            return x * np.exp((-2.0 * x / 3.0)) / (x - 2.0)
-
-        def df(x):
-            """Derivative of the nonlinear equation."""
-            return (
-                (2.0 / 3.0) * (-(x**2.0) + 2.0 * x - 3.0) * np.exp(-2.0 * x / 3.0)
-            ) / ((x - 2.0) ** 2.0)
-
         if np.min(density) <= 0.0:
             print(
                 f"Warning: Density has non-positive values, np.min(density) = {np.min(density)} points will be clipped to avoid division by zero or unphysical negative values."
             )
 
-        # this active mask ensures that we only compute the dipole for points where the density is above a certain threshold
+        # Mask 'active' so only points with non-zero and non-negative density are considered for the Newton-Raphson iteration
         density_cutoff = 1e-10
         active = density > density_cutoff
         dipole = np.zeros_like(density, dtype=float)
@@ -153,9 +132,8 @@ class XDMParameters:
 
         dens = np.clip(density, 1e-10, None)
         grad2 = np.sum(gradient**2, axis=1)
-        Q = (1.0 / 6.0) * (
-            laplacian - (4.0 * posdef_kin) + ((1.0 / 2.0) * grad2 / dens)
-        )
+        # Positive-definite kinetic energy density is definied as tau = 1/2 sum_i |grad phi_i|^2
+        Q = (1.0 / 6.0) * (laplacian - (4.0 * posdef_kin) + ((1.0 / 2.0) * grad2 / dens))
 
         # Catch if Q is zero or NaN, rhs is the right-hand side of the equation to solve for the dipole
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -170,52 +148,68 @@ class XDMParameters:
             print("Warning: No valid points for Newton-Raphson iteration.")
             return dipole
 
-        r = rhs[valid]
         d = dens[valid]
-        direction = np.sign(r)
+        r_valid = np.asarray(rhs[valid], dtype=float)
+        x = np.full(r_valid.shape, np.nan)
+        conv = np.zeros(r_valid.shape, dtype=bool)
+        ok = np.isfinite(r_valid) & (r_valid != 0.0)
+        r = r_valid[ok]
+        if r.size == 0:
+            print("Warning: No valid points for Newton-Raphson iteration after filtering.")
+            return dipole
 
-        # Initial guess for Newton-Raphson iteration
-        x = np.full(r.shape, x0)
-        found = np.zeros(r.shape, dtype=bool)
-        for _ in range(16):
-            trial = x0 + (direction * step)
-            # Trial point lies between pole and root and not already found
-            ok = (direction * (f(trial) - r) > 0.0) & (~found)
-            # Points that passed store trial value and mark as found
-            x[ok] = trial[ok]
-            found |= ok
-            step *= 0.1
-        if not found.all():
-            raise RuntimeError(f"No initial guess for {(~found).sum()} grid points")
+        # Define nonlinear equation and its derivative for Newton-Raphson iteration
+        f = lambda x: x * np.exp((-2.0 * x / 3.0)) - r * (x - 2.0)
+        df = lambda x: np.exp(-2.0 * x / 3.0) * (1.0 - 2.0 * x / 3.0) - r
 
-        # Newton-Raphson iteration
-        from scipy.optimize import newton
+        # Create search intervals for root-finding based on sign of rhs
+        neg = r < 0.0
+        step = np.where(neg, -1.0, 1.0)  # handles both positive and negative rhs values
+        low = np.where(neg, 0.0, 2.0)  # lower bound on root search interval
+        high = np.where(neg, 2.0, 4.0)  # upper bound on root search interval
 
-        x, converged, zero_der = newton(
-            lambda x, rhs: f(x) - rhs,
-            x0=x,
-            fprime=lambda x, rhs: df(x),
-            args=(r,),
-            tol=tol,
-            maxiter=max_iter,
-            full_output=True,
-            disp=False,  # don't raise if some points fail
-        )
+        # Root of positive branch can be far from x=2.0, expand search interval until f(high) <= 0.0
+        for _ in range(80):
+            need = ~neg & (f(high) > 0.0)
+            if not need.any():
+                break
+            high = np.where(need, high * 2.0, high)
 
-        not_converged = ~converged
-        if not_converged.any():
-            print(
-                f"Warning: {not_converged.sum()} of {r.size} points did not converge."
+        # Shrink search interval and take safe Newton-Raphson steps
+        xi = 0.5 * (low + high)
+        active = np.ones(r.shape, dtype=bool)
+        for _ in range(max_iter):
+            fx = f(xi)
+            left = step * fx > 0.0  # update bracketing interval
+            low = np.where(left, xi, low)
+            high = np.where(left, high, xi)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                xn = xi - fx / df(xi)  # Newton-Raphson step
+            done = np.abs(xn - xi) <= tol * (
+                1.0 + np.abs(xn)
+            )  # mix of absolute and relative tolerance
+            bad = ~np.isfinite(xn) | (xn <= low) | (xn >= high)
+            xn = np.where(bad & ~done, 0.5 * (low + high), xn)
+            xi = np.where(active, xn, xi)
+            active &= ~done
+            if not active.any():
+                break
+
+        # Check convergence
+        resid = np.abs(f(xi))
+        converged = ~active & np.isfinite(resid) & (resid <= tol * (1.0 + np.abs(r)))
+        x[ok] = xi
+        conv[ok] = converged
+        not_conv = ~converged
+        if not_conv.any():
+            raise RuntimeError(
+                f"Newthon-Raphson failed to converge after a maximum of {max_iter} iteration: {tol}"
             )
 
-        # Compute the exchange-hole dipole for valid points
-        a = ((8.0 * np.pi * d) / np.exp(-x)) ** (1.0 / 3.0)
-
-        # In order to
-        # dipole = np.full(dens.shape, 1e-10)
-        b_valid = x / a
-        b_valid[not_converged] = 1e-10  # assign small value to non-converged points
-        dipole[valid] = b_valid  # assign computed values to valid points
+        # Compute the exchange-hole dipole
+        a = np.cbrt(8.0 * np.pi * d) * np.exp(x / 3.0)
+        b = x / a
+        dipole[valid] = b
         return dipole
 
     def _compute_hole_expectation_moments_for_atom(
@@ -231,7 +225,7 @@ class XDMParameters:
         grid : MolGrid
             Full molecular integration grid with n_points.
         part_weights : np.ndarray
-            Partition/Stockholder weights for each grid point, shaped ``(3, n_points)``.
+            Partition/Stockholder weights for each grid point, shaped ``(n_atoms, n_points)``.
         density : np.ndarray
             Electron density at each grid point, shaped ``(n_points,)``.
         dipole : np.ndarray
@@ -248,7 +242,7 @@ class XDMParameters:
         r_vec = atcoord - grid.points
         r_mag = np.linalg.norm(r_vec, axis=1)
 
-        # Ensure that the dipole does not exceed distance to the closest nucleus
+        # Ensure that the dipole does not exceed distance to the atom
         dipole = np.minimum(dipole, r_mag)
 
         # Compute the expectation values of the exchange-hole multipole moments up to a specified order
@@ -286,9 +280,7 @@ class XDMParameters:
         c8 : np.ndarray
             C8 dispersion coefficient, shaped ``(n_atoms, n_atoms)``
         """
-        return ((3.0 / 2.0) * (M1_i * M2_j + M2_i * M1_j) * a_i * a_j) / (
-            M1_i * a_j + M1_j * a_i
-        )
+        return ((3.0 / 2.0) * (M1_i * M2_j + M2_i * M1_j) * a_i * a_j) / (M1_i * a_j + M1_j * a_i)
 
     @staticmethod
     def compute_c10(M1_i, M1_j, M2_i, M2_j, M3_i, M3_j, a_i, a_j):
@@ -303,9 +295,9 @@ class XDMParameters:
         c10 : np.ndarray
             C10 dispersion coefficient, shaped ``(n_atoms, n_atoms)``
         """
-        return 2.0 * ((M1_i * M3_j + M3_i * M1_j) * a_i * a_j) / (
-            M1_i * a_j + M1_j * a_i
-        ) + ((21.0 / 5.0) * (M2_i * M2_j * a_i * a_j) / (M1_i * a_j + M1_j * a_i))
+        return 2.0 * ((M1_i * M3_j + M3_i * M1_j) * a_i * a_j) / (M1_i * a_j + M1_j * a_i) + (
+            (21.0 / 5.0) * (M2_i * M2_j * a_i * a_j) / (M1_i * a_j + M1_j * a_i)
+        )
 
     def xdm_parameters(
         self,
@@ -366,10 +358,7 @@ class XDMParameters:
 
         volume_ratios = atvolumes / ref_atvolumes
         a_eff = np.array(
-            [
-                (volume_ratios[i]) * Element(atnum).pold["crc"]
-                for i, atnum in enumerate(atnums)
-            ]
+            [(volume_ratios[i]) * Element(atnum).pold["crc"] for i, atnum in enumerate(atnums)]
         )
 
         dipole_a = self._compute_hole_dipole_magnitude(
@@ -378,8 +367,6 @@ class XDMParameters:
         dipole_b = self._compute_hole_dipole_magnitude(
             density_b, gradient_b, laplacian_b, posdef_kin_b
         )
-        print(dipole_a.shape, "dipole_a.shape")
-        print(dipole_b.shape, "dipole_b.shape")
 
         # Store the exchange-hole multipole moments up to the specified order for each atom in a 2D array
         if higher_order_terms:
@@ -400,15 +387,11 @@ class XDMParameters:
             )
 
         # Compute the C6, C8, and C10 dispersion coefficients for each atom pair avoiding for loops
-        M1 = (
-            moments_a[:, 0] + moments_b[:, 0]
-        )  # Sum of first-order moments for each atom
+        M1 = moments_a[:, 0] + moments_b[:, 0]  # Sum of first-order moments for each atom
         c6s = self.compute_c6(M1[:, None], M1[None, :], a_eff[:, None], a_eff[None, :])
         # We don't need for the moment the full pair matrix so C6 is returned as the atomic C6 coefficients,
         # not the pairwise matrix. The pairwise matrix can be computed later if needed.
-        c6s = np.diag(
-            c6s
-        )  # Extract the diagonal elements to get atomic C6 coefficients
+        c6s = np.diag(c6s)  # Extract the diagonal elements to get atomic C6 coefficients
 
         if higher_order_terms:
             M2 = moments_a[:, 1] + moments_b[:, 1]
@@ -421,9 +404,7 @@ class XDMParameters:
                 a_eff[:, None],
                 a_eff[None, :],
             )
-            c8s = np.diag(
-                c8s
-            )  # Extract the diagonal elements to get atomic C8 coefficients
+            c8s = np.diag(c8s)  # Extract the diagonal elements to get atomic C8 coefficients
             c10s = self.compute_c10(
                 M1[:, None],
                 M1[None, :],
@@ -434,9 +415,7 @@ class XDMParameters:
                 a_eff[:, None],
                 a_eff[None, :],
             )
-            c10s = np.diag(
-                c10s
-            )  # Extract the diagonal elements to get atomic C10 coefficients
+            c10s = np.diag(c10s)  # Extract the diagonal elements to get atomic C10 coefficients
         else:
             # If higher_order_terms is False, set c8s and c10s to None
             c8s = None
