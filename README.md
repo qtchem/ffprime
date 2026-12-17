@@ -27,8 +27,10 @@ conda activate env_qcdevs_py310
  pip install git+https://github.com/theochem/grid.git
  pip install git+https://github.com/theochem/gbasis.git
  pip install git+https://github.com/theochem/denspart.git
- pip install git+https://github.com/theochem/AtomDB.git
-
+ # install AtomDB 
+ git clone https://github.com/theochem/AtomDB.git
+ cd AtomDB
+ pip install -e .
  # install FFprime
  git clone https://github.com/theochem/ffprime.git
  cd ffprime
