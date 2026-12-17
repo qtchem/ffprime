@@ -91,6 +91,9 @@ def ffprime_water():
         "c6": c6s,
         "c8": c8s,
         "c10": c10s,
+        "ref_atvolumes": ref_atvolumes,
+        "atvolumes": atvolumes,
+        "a_eff": a_eff,
     }
 
 
@@ -110,7 +113,39 @@ def postg_water():
         "M1": np.array([6.4291878706, 0.71388001856, 0.77681399532]),
         "M2": np.array([55.613596185, 3.0621180895, 3.5204186535]),
         "M3": np.array([546.96781273, 23.420604202, 28.596484963]),
+        "atvolumes": np.array([27.77429239, 1.6595269, 1.8437556174]),
+        "ref_atvolumes": np.array([22.954305454, 8.3489695346, 8.3489695346]),
+        "a_eff": np.array([6.5486204764, 0.89442435842, 0.99371690524]),
     }
+
+
+class TestXDMExtras:
+    def test_volumes(self, ffprime_water, postg_water):
+        """Test atomic volumes."""
+        np.testing.assert_allclose(
+            ffprime_water["atvolumes"],
+            postg_water["atvolumes"],
+            rtol=1e-2,
+            err_msg="Atomic volumes deviate from postg reference",
+        )
+
+    def test_ref_volumes(self, ffprime_water, postg_water):
+        """Test reference atomic volumes."""
+        np.testing.assert_allclose(
+            ffprime_water["ref_atvolumes"],
+            postg_water["ref_atvolumes"],
+            rtol=1e-2,
+            err_msg="Reference atomic volumes deviate from postg reference",
+        )
+
+    def test_atomic_pols(self, ffprime_water, postg_water):
+        """Test atomic polarizabilities."""
+        np.testing.assert_allclose(
+            ffprime_water["a_eff"],
+            postg_water["a_eff"],
+            rtol=1e-2,
+            err_msg="Atomic polarizabilities deviate from postg reference",
+        )
 
 
 class TestXDMMoments:
