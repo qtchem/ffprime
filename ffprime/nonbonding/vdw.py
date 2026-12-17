@@ -391,7 +391,8 @@ class XDMParameters:
         c6s = self.compute_c6(M1[:, None], M1[None, :], a_eff[:, None], a_eff[None, :])
         # We don't need for the moment the full pair matrix so C6 is returned as the atomic C6 coefficients,
         # not the pairwise matrix. The pairwise matrix can be computed later if needed.
-        c6s = np.diag(c6s)  # Extract the diagonal elements to get atomic C6 coefficients
+        c6s = c6s[np.triu_indices_from(c6s)]
+        # Extract the diagonal elements to get atomic C6 coefficients
 
         if higher_order_terms:
             M2 = moments_a[:, 1] + moments_b[:, 1]
@@ -404,7 +405,8 @@ class XDMParameters:
                 a_eff[:, None],
                 a_eff[None, :],
             )
-            c8s = np.diag(c8s)  # Extract the diagonal elements to get atomic C8 coefficients
+            c8s = c8s[np.triu_indices_from(c8s)]
+            # Extract the diagonal elements to get atomic C8 coefficients
             c10s = self.compute_c10(
                 M1[:, None],
                 M1[None, :],
@@ -415,10 +417,11 @@ class XDMParameters:
                 a_eff[:, None],
                 a_eff[None, :],
             )
-            c10s = np.diag(c10s)  # Extract the diagonal elements to get atomic C10 coefficients
+            c10s = c10s[np.triu_indices_from(c10s)]
+            # Extract the diagonal elements to get atomic C10 coefficients
         else:
             # If higher_order_terms is False, set c8s and c10s to None
             c8s = None
             c10s = None
 
-        return c6s, c8s, c10s, a_eff, volume_ratios
+        return moments_a + moments_b, c6s, c8s, c10s, a_eff, volume_ratios
