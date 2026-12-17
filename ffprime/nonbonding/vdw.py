@@ -10,18 +10,49 @@ from gbasis.evals.density import (
 
 
 class TSParameters:
-    def __init__(self, atnums, atvolumes, ref_atvolumes):
-        self.atnums = atnums
-        self.atvolumes = atvolumes
-        self.ref_atvolumes = ref_atvolumes
-        self.c6s_eff, self.a_eff, self.volume_ratios = TSParameters.ts_parameters(
-            atnums, atvolumes, ref_atvolumes
+    def __init__(self, atnums, atvolumes, ref_atvolumes, database="chu"):
+        """Initialize Tkatchenko-Scheffler class.
+
+        Parameters
+        ----------
+        atnums : array_like of int
+            Atomic numbers of the atoms, shaped ``(n_atoms,)``.
+        atvolumes : array_like of float
+            Effective atomic volumes in the molecular environment, shaped ``(n_atoms,)``.
+        ref_atvolumes : array_like of float
+            Reference free-atom volumes, shaped ``(n_atoms,)``.
+        database : str, optional
+            The database to use for the free-atom dispersion coefficients and atomic polarizabilities. Default is 'chu'.
+        """
+        self.atnums, self.atvolumes, self.ref_atvolumes, self.database = self._validate_inputs(
+            atnums, atvolumes, ref_atvolumes, database
         )
 
     @staticmethod
-    def ts_parameters(atnums, atvolumes, ref_atvolumes):
+    def _validate_inputs(atnums, atvolumes, ref_atvolumes, database):
+        """Check that inputs are valid."""
+        atnums = np.asarray(atnums)
+        atvolumes = np.asarray(atvolumes, dtype=float)
+        ref_atvolumes = np.asarray(ref_atvolumes, dtype=float)
+
+        if not (atnums.shape == atvolumes.shape == ref_atvolumes.shape):
+            raise ValueError(
+                "Input arrays must have the same shape: "
+                f"atnums.shape={atnums.shape}, "
+                f"atvolumes.shape={atvolumes.shape}, "
+                f"ref_atvolumes.shape={ref_atvolumes.shape}"
+            )
+        if atnums.size == 0:
+            raise ValueError("Input arrays must not be empty.")
+        if database not in ("chu", "crc"):
+            raise ValueError("Invalid database specified. Supported databases are 'chu' and 'crc'.")
+
+        return atnums, atvolumes, ref_atvolumes, database
+
+    @staticmethod
+    def compute_TS_parameters(atnums, atvolumes, ref_atvolumes, database="chu"):
         """Compute Tkatchenko-Scheffler dispersion parameters for a set of atoms.
-        ..math::
+        .. math::
             C6_eff = (V_eff / V_ref)^2 * C6_free
             a_eff = (V_eff / V_ref) * a_free
 
@@ -33,12 +64,16 @@ class TSParameters:
             Effective atomic volumes in the molecular environment, shaped ``(n_atoms,)``.
         ref_atvolumes : array_like of float
             Reference free-atom volumes, shaped ``(n_atoms,)``.
+        database : str, optional
+            The database to use for the free-atom dispersion coefficients and atomic polarizabilities. Default
 
         Returns
         -------
         c6s_eff : np.ndarray
             Environment-dependent atomic C6 dispersion coefficients,
             shaped ``(n_atoms,)``.
+        c8s_eff : None
+        c10s_eff : None
         a_eff : np.ndarray
             Environment-dependent atomic static polarizabilities,
             shaped ``(n_atoms,)``.
@@ -53,15 +88,27 @@ class TSParameters:
         The C6 coefficients scale quadratically with the volume ratio,
         while static polarizabilities scale linearly.
         """
-        volume_ratios = np.array([atvolumes[i] / ref_atvolumes[i] for i in range(len(atnums))])
-        c6s_eff = np.array(
-            [(volume_ratios[i]) ** 2 * Element(atnum).c6["chu"] for i, atnum in enumerate(atnums)]
-        )
-        a_eff = np.array(
-            [(volume_ratios[i]) * Element(atnum).pold["chu"] for i, atnum in enumerate(atnums)]
+        atnums, atvolumes, ref_atvolumes, database = TSParameters._validate_inputs(
+            atnums, atvolumes, ref_atvolumes, database
         )
 
-        return c6s_eff, a_eff, volume_ratios
+        volume_ratios = atvolumes / ref_atvolumes
+        elements = [Element(atnum) for atnum in atnums]
+        c6_free = np.array([element.c6[database] for element in elements])
+        a_free = np.array([element.pold[database] for element in elements])
+
+        c6s_eff = volume_ratios**2 * c6_free
+        a_eff = volume_ratios * a_free
+
+        return c6s_eff, None, None, a_eff, volume_ratios
+
+    def apply_TS_parameters(self):
+        """Apply Tkatchenko-Scheffler dispersion parameters to self."""
+        self.c6s_eff, self.c8s_eff, self.c10s_eff, self.a_eff, self.volume_ratios = (
+            self.compute_TS_parameters(
+                self.atnums, self.atvolumes, self.ref_atvolumes, self.database
+            )
+        )
 
 
 class XDMParameters:
