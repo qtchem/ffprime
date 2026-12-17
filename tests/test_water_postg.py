@@ -11,6 +11,7 @@ from denspart.mbis import MBISProModel
 from denspart.vh import optimize_reduce_pro_model
 from denspart.properties import safe_ratio
 from gbasis.evals.density import *
+from atomdb import Element
 
 from ffprime.nonbonding.vdw import XDMParameters
 from ffprime.nonbonding.utils import compute_volumes
@@ -85,6 +86,7 @@ def ffprime_water():
     )
 
     return {
+        "atnums": mol.atnums,
         "M1": moments[:, 0],
         "M2": moments[:, 1],
         "M3": moments[:, 2],
@@ -297,4 +299,187 @@ class TestXDMDispersionCoefficients:
             expected_c10_mol,
             rtol=1e-2,
             err_msg="Molecular C10 coefficient deviates from postg reference",
+        )
+
+
+@pytest.fixture(scope="module")
+def ffprime_with_postg_reference_volume_water(ffprime_water, postg_water):
+    """XDMParameters computed with FFprime using PostG reference volumes."""
+
+    # Load the molecule corresponding 1-RDM and basis set
+    mol = load_one(MOLDEN__FILE)
+    coeffs, occs = mol.mo.coeffs, mol.mo.occs
+    rdm = np.dot(coeffs * occs, coeffs.T)
+    basis = from_iodata(mol)
+
+    # Construct molecular grid
+    oned = GaussChebyshev(npoints=100)
+    rgrid = BeckeRTransform(0.0, R=1.5).transform_1d_grid(oned)
+    grid = MolGrid.from_size(
+        atnums=mol.atnums,
+        atcoords=mol.atcoords,
+        rgrid=rgrid,
+        size=434,
+        aim_weights=BeckeWeights(),
+        store=True,
+    )
+
+    # Get Stockholder weights for XDM calculation
+    dens = evaluate_density(rdm, basis, grid.points)
+    mbis_model_init = MBISProModel.from_geometry(mol.atnums, mol.atcoords)
+    mbis_model, localgrids = optimize_reduce_pro_model(
+        mbis_model_init,
+        grid,
+        dens,
+        1e-8,
+        1000,
+        1e-20,
+        ComputeCache(),
+    )
+    pro = mbis_model.compute_density(grid, localgrids)
+    stockholder_weights = []
+    for iatom in range(mbis_model.natom):
+        pro_atom = mbis_model.compute_proatom(iatom, grid.points)
+        weight = safe_ratio(pro_atom, pro)
+        stockholder_weights.append(weight)
+    stockholder_weights = np.array(stockholder_weights)
+
+    # Compute atomic volumes for XDM calculation
+    unique_atnums = sorted(set((mol.atnums).tolist()))
+    ref_atvolumes, atvolumes = compute_volumes(
+        mol.atnums, unique_atnums, mbis_model, grid, dens, localgrids
+    )
+
+    # Create an XDMParameters instance for water
+    xdm_test = XDMParameters(
+        mol=mol,
+        grid=grid,
+        part_weights=stockholder_weights,
+        atvolumes=atvolumes,
+        ref_atvolumes=ref_atvolumes,
+        higher_order_terms=True,
+    )
+
+    rdm_a = (mol.mo.coeffsa * mol.mo.occsa) @ mol.mo.coeffsa.conj().T
+    rdm_b = (mol.mo.coeffsb * mol.mo.occsb) @ mol.mo.coeffsb.conj().T
+    basis = from_iodata(mol)
+
+    atcoords = mol.atcoords
+    atnums = mol.atnums
+
+    density_a = evaluate_density(rdm_a, basis, grid.points)
+    density_b = evaluate_density(rdm_b, basis, grid.points)
+    gradient_a = evaluate_density_gradient(rdm_a, basis, grid.points)
+    gradient_b = evaluate_density_gradient(rdm_b, basis, grid.points)
+    laplacian_a = evaluate_density_laplacian(rdm_a, basis, grid.points)
+    laplacian_b = evaluate_density_laplacian(rdm_b, basis, grid.points)
+    posdef_kin_a = evaluate_posdef_kinetic_energy_density(rdm_a, basis, grid.points)
+    posdef_kin_b = evaluate_posdef_kinetic_energy_density(rdm_b, basis, grid.points)
+
+    volume_ratios = ffprime_water["atvolumes"] / postg_water["ref_atvolumes"]
+    a_eff = np.array(
+        [
+            (volume_ratios[i]) * Element(atnum).pold["crc"]
+            for i, atnum in enumerate(ffprime_water["atnums"])
+        ]
+    )
+
+    # Compute the dipole moments of the exchange-hole for each spin
+    dipole_a = xdm_test._compute_hole_dipole_magnitude(
+        density_a, gradient_a, laplacian_a, posdef_kin_a
+    )
+    dipole_b = xdm_test._compute_hole_dipole_magnitude(
+        density_b, gradient_b, laplacian_b, posdef_kin_b
+    )
+
+    moments_a = np.zeros((len(atnums), 3), dtype=float)
+    for i in range(len(atnums)):
+        moments_a[i, :] = xdm_test._compute_hole_expectation_moments_for_atom(
+            atcoords[i], grid, stockholder_weights[i], density_a, dipole_a, 3
+        )
+
+    moments_b = np.zeros((len(atnums), 3), dtype=float)
+    for i in range(len(atnums)):
+        moments_b[i, :] = xdm_test._compute_hole_expectation_moments_for_atom(
+            atcoords[i], grid, stockholder_weights[i], density_b, dipole_b, 3
+        )
+
+    M1 = moments_a[:, 0] + moments_b[:, 0]
+    c6s = xdm_test.compute_c6(M1[:, None], M1[None, :], a_eff[:, None], a_eff[None, :])
+    c6s = c6s[np.triu_indices_from(c6s)]
+    M2 = moments_a[:, 1] + moments_b[:, 1]
+    M3 = moments_a[:, 2] + moments_b[:, 2]
+    c8s = xdm_test.compute_c8(
+        M1[:, None],
+        M1[None, :],
+        M2[:, None],
+        M2[None, :],
+        a_eff[:, None],
+        a_eff[None, :],
+    )
+    c8s = c8s[np.triu_indices_from(c8s)]
+    c10s = xdm_test.compute_c10(
+        M1[:, None],
+        M1[None, :],
+        M2[:, None],
+        M2[None, :],
+        M3[:, None],
+        M3[None, :],
+        a_eff[:, None],
+        a_eff[None, :],
+    )
+    c10s = c10s[np.triu_indices_from(c10s)]
+
+    return {
+        "atnums": mol.atnums,
+        "c6": c6s,
+        "c8": c8s,
+        "c10": c10s,
+        "a_eff": a_eff,
+    }
+
+
+class TestXDMWithPostGReferenceVolumes:
+    def test_atomic_pols_with_postg_reference_volume(
+        self, ffprime_with_postg_reference_volume_water, postg_water
+    ):
+        """Test atomic polarizabilities with PostG reference volumes."""
+        np.testing.assert_allclose(
+            ffprime_with_postg_reference_volume_water["a_eff"],
+            postg_water["a_eff"],
+            rtol=1e-2,
+            err_msg="Atomic polarizabilities with PostG reference volumes deviate from postg reference",
+        )
+
+    def test_c6_coefficients_with_postg_reference_volume(
+        self, ffprime_with_postg_reference_volume_water, postg_water
+    ):
+        """Test C6 coefficients."""
+        np.testing.assert_allclose(
+            ffprime_with_postg_reference_volume_water["c6"],
+            postg_water["c6"],
+            rtol=1e-2,
+            err_msg="C6 coefficients deviate from postg reference",
+        )
+
+    def test_c8_coefficients_with_postg_reference_volume(
+        self, ffprime_with_postg_reference_volume_water, postg_water
+    ):
+        """Test C8 coefficients."""
+        np.testing.assert_allclose(
+            ffprime_with_postg_reference_volume_water["c8"],
+            postg_water["c8"],
+            rtol=1e-2,
+            err_msg="C8 coefficients deviate from postg reference",
+        )
+
+    def test_c10_coefficients_with_postg_reference_volume(
+        self, ffprime_with_postg_reference_volume_water, postg_water
+    ):
+        """Test C10 coefficients."""
+        np.testing.assert_allclose(
+            ffprime_with_postg_reference_volume_water["c10"],
+            postg_water["c10"],
+            rtol=1e-2,
+            err_msg="C10 coefficients deviate from postg reference",
         )
